@@ -137,13 +137,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var labelSearch: TextView
     private lateinit var labelLibrary: TextView
 
-    // Hardware-Safe Video Stage Host + Sibling 1:1 Popup Controls
+    // Zero-Resize Video Stage Host + Sibling 1:1 Fullscreen & Popup Controls
     private lateinit var rootFrame: FrameLayout
+    private lateinit var fullscreenBackdrop: View
     private lateinit var floatingVideoPopup: FrameLayout
     private lateinit var popupVideoSlot: FrameLayout
     private lateinit var webViewContainer: FrameLayout
     private lateinit var videoBufferingSpinner: ProgressBar
     private lateinit var normalVideoTouchOverlay: View
+    private lateinit var fullscreenControlsHost: FrameLayout
     private lateinit var popupControlsHost: FrameLayout
     private lateinit var popupDragOverlay: View
     private lateinit var btnPopupClose: ImageView
@@ -169,8 +171,8 @@ class MainActivity : AppCompatActivity() {
     private var hasReceivedStateForCurrentTrack = false
     private var hasRetriedCurrentTrack = false
     private var lastOscillationReloadMs = 0L
-    private var lastStageLpWidth = -999
-    private var lastStageLpHeight = -999
+    private var fixedStageWidthPx = 0
+    private var fixedStageHeightPx = 0
 
     // Full-Screen Now Playing UI + Unified Player Header Views
     private lateinit var nowPlayingOverlay: View
@@ -260,7 +262,6 @@ class MainActivity : AppCompatActivity() {
     private var currentMixLabel: String = "Up Next"
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
-    private var pendingFullscreenWasPlaying = false
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private var pendingResizeRecoverRunnable: Runnable? = null
@@ -1038,33 +1039,12 @@ class MainActivity : AppCompatActivity() {
 
         wv.webChromeClient = object : WebChromeClient() {
             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
-                if (customView != null) {
-                    callback?.onCustomViewHidden()
-                    return
-                }
-                customView = view
-                customViewCallback = callback
-                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                hideSystemBars()
-                (window.decorView as FrameLayout).addView(
-                    customView,
-                    FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.MATCH_PARENT,
-                        FrameLayout.LayoutParams.MATCH_PARENT
-                    )
-                )
+                callback?.onCustomViewHidden()
+                runOnUiThread { enterVideoFullscreen() }
             }
 
             override fun onHideCustomView() {
-                if (customView == null) return
-                (window.decorView as FrameLayout).removeView(customView)
-                customView = null
-                customViewCallback?.onCustomViewHidden()
-                evalPlayerJs("(function(){ if(document.fullscreenElement){ document.exitFullscreen(); } const v=document.querySelector('video'); if(v && v.webkitExitFullscreen){ v.webkitExitFullscreen(); } })();")
-                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                showSystemBars()
+                runOnUiThread { exitVideoFullscreen() }
             }
         }
 
@@ -1212,13 +1192,15 @@ class MainActivity : AppCompatActivity() {
         labelSearch = findViewById(R.id.labelSearch)
         labelLibrary = findViewById(R.id.labelLibrary)
 
-        // Hardware-Safe Video Stage Host + Sibling Popup Controls
+        // Zero-Resize Video Stage Host + Sibling Fullscreen & Popup Controls
         rootFrame = findViewById(R.id.rootFrame)
+        fullscreenBackdrop = findViewById(R.id.fullscreenBackdrop)
         floatingVideoPopup = findViewById(R.id.floatingVideoPopup)
         popupVideoSlot = findViewById(R.id.popupVideoSlot)
         webViewContainer = findViewById(R.id.webViewContainer)
         videoBufferingSpinner = findViewById(R.id.videoBufferingSpinner)
         normalVideoTouchOverlay = findViewById(R.id.normalVideoTouchOverlay)
+        fullscreenControlsHost = findViewById(R.id.fullscreenControlsHost)
         popupControlsHost = findViewById(R.id.popupControlsHost)
         popupDragOverlay = findViewById(R.id.popupDragOverlay)
         btnPopupClose = findViewById(R.id.btnPopupClose)
@@ -1241,6 +1223,23 @@ class MainActivity : AppCompatActivity() {
         nowPlayingOverlay = findViewById(R.id.nowPlayingOverlay)
         playerTopBar = findViewById(R.id.playerTopBar)
         mediaStageContainer = findViewById(R.id.mediaStageContainer)
+
+        val portraitW = minOf(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
+        fixedStageWidthPx = portraitW.coerceAtLeast(dpToPx(320))
+        fixedStageHeightPx = (fixedStageWidthPx * 9f / 16f).toInt().coerceIn(dpToPx(200), dpToPx(250))
+
+        val fixedStageLp = floatingVideoPopup.layoutParams as FrameLayout.LayoutParams
+        fixedStageLp.width = fixedStageWidthPx
+        fixedStageLp.height = fixedStageHeightPx
+        fixedStageLp.setMargins(0, 0, 0, 0)
+        floatingVideoPopup.layoutParams = fixedStageLp
+        setMediaStageHeight(fixedStageHeightPx, 0f)
+
+        rootFrame.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            if (isVideoFullscreen && (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop)) {
+                rootFrame.post { if (isVideoFullscreen) applyVideoStageMode() }
+            }
+        }
         songArtContainer = findViewById(R.id.songArtContainer)
         playerAlbumArt = findViewById(R.id.playerAlbumArt)
         btnModeSong = findViewById(R.id.btnModeSong)
@@ -2431,7 +2430,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== HARDWARE-SAFE VIDEO STAGE (GPU-SCALED POPUP, ZERO bringToFront) ====================
+    // ==================== ZERO-RESIZE GPU VIDEO STAGE (NORMAL / GPU-FULLSCREEN / GPU-POPUP / SONG) ====================
 
     private fun setMediaStageHeight(heightPx: Int, weight: Float) {
         val lp = mediaStageContainer.layoutParams as LinearLayout.LayoutParams
@@ -2442,64 +2441,73 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateStageLayoutSizeIfChanged(targetWidth: Int, targetHeight: Int) {
-        if (lastStageLpWidth == targetWidth && lastStageLpHeight == targetHeight) return
-        lastStageLpWidth = targetWidth
-        lastStageLpHeight = targetHeight
-        val lp = floatingVideoPopup.layoutParams as FrameLayout.LayoutParams
-        lp.width = targetWidth
-        lp.height = targetHeight
-        lp.setMargins(0, 0, 0, 0)
-        floatingVideoPopup.layoutParams = lp
-    }
-
     private fun computePopupScaleAndBounds(): Triple<Float, Int, Int> {
-        val fullW = if (rootFrame.width > 0) rootFrame.width else resources.displayMetrics.widthPixels
-        val fullH = dpToPx(228)
+        val fullW = if (fixedStageWidthPx > 0) fixedStageWidthPx else resources.displayMetrics.widthPixels
+        val fullH = if (fixedStageHeightPx > 0) fixedStageHeightPx else dpToPx(228)
         val scale = 0.50f
         val scaledW = (fullW * scale).toInt().coerceAtLeast(dpToPx(168))
-        val scaledH = (fullH * scale).toInt().coerceAtLeast(dpToPx(104))
+        val scaledH = (fullH * scale).toInt().coerceAtLeast(dpToPx(96))
         return Triple(scale, scaledW, scaledH)
     }
 
     private fun applyVideoStageMode() {
         val hasTrack = currentTrack != null && !isPlaybackDismissed
         if (!hasTrack) {
+            fullscreenBackdrop.visibility = View.GONE
             floatingVideoPopup.visibility = View.GONE
+            fullscreenControlsHost.visibility = View.GONE
             popupControlsHost.visibility = View.GONE
             return
         }
 
-        val normalH = dpToPx(228)
+        // floatingVideoPopup NEVER changes LayoutParams (always fixedStageWidthPx x fixedStageHeightPx)!
+        // Every mode switch (Fullscreen, Normal, Popup, Song) is a pure 60fps GPU matrix transform
+        // with ZERO WebView resize, ZERO OS orientation change, and ZERO MediaCodec reset.
+        val stageW = if (fixedStageWidthPx > 0) fixedStageWidthPx else resources.displayMetrics.widthPixels
+        val stageH = if (fixedStageHeightPx > 0) fixedStageHeightPx else dpToPx(228)
+        val rootW = if (rootFrame.width > 0) rootFrame.width else resources.displayMetrics.widthPixels
+        val rootH = if (rootFrame.height > 0) rootFrame.height else resources.displayMetrics.heightPixels
 
         when {
             isVideoFullscreen -> {
-                updateStageLayoutSizeIfChanged(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                )
+                // Pure 90-degree GPU-rotated + GPU-scaled landscape fullscreen
+                val scale = minOf(rootH.toFloat() / stageW.toFloat(), rootW.toFloat() / stageH.toFloat())
+                val tx = (rootW + stageH * scale) / 2f
+                val ty = (rootH - stageW * scale) / 2f
+
+                fullscreenBackdrop.visibility = View.VISIBLE
+
                 floatingVideoPopup.pivotX = 0f
                 floatingVideoPopup.pivotY = 0f
-                floatingVideoPopup.scaleX = 1f
-                floatingVideoPopup.scaleY = 1f
-                floatingVideoPopup.translationX = 0f
-                floatingVideoPopup.translationY = 0f
+                floatingVideoPopup.rotation = 90f
+                floatingVideoPopup.scaleX = scale
+                floatingVideoPopup.scaleY = scale
+                floatingVideoPopup.translationX = tx
+                floatingVideoPopup.translationY = ty
                 floatingVideoPopup.visibility = View.VISIBLE
+
+                // Crisp 1:1 sibling landscape controls host rotated 90 deg around (0,0)
+                val fsLp = fullscreenControlsHost.layoutParams as FrameLayout.LayoutParams
+                if (fsLp.width != rootH || fsLp.height != rootW) {
+                    fsLp.width = rootH
+                    fsLp.height = rootW
+                    fsLp.setMargins(0, 0, 0, 0)
+                    fullscreenControlsHost.layoutParams = fsLp
+                }
+                fullscreenControlsHost.pivotX = 0f
+                fullscreenControlsHost.pivotY = 0f
+                fullscreenControlsHost.rotation = 90f
+                fullscreenControlsHost.translationX = rootW.toFloat()
+                fullscreenControlsHost.translationY = 0f
+                fullscreenControlsHost.visibility = View.VISIBLE
 
                 popupControlsHost.visibility = View.GONE
                 normalVideoTouchOverlay.visibility = View.GONE
                 btnToggleFullscreen.visibility = View.GONE
-                fullscreenTouchCatcher.visibility = View.VISIBLE
             }
 
             isInFloatingPopup -> {
-                // Keep exact MATCH_PARENT x 228dp layout size and GPU-scale down to 50%!
-                // Zero WebView resize, zero MediaCodec reallocation, zero white box, zero pause!
-                updateStageLayoutSizeIfChanged(FrameLayout.LayoutParams.MATCH_PARENT, normalH)
                 val (scale, scaledW, scaledH) = computePopupScaleAndBounds()
-
-                val rootW = if (rootFrame.width > 0) rootFrame.width else resources.displayMetrics.widthPixels
-                val rootH = if (rootFrame.height > 0) rootFrame.height else resources.displayMetrics.heightPixels
                 val maxX = (rootW - scaledW - dpToPx(10)).coerceAtLeast(dpToPx(8)).toFloat()
                 val maxY = (rootH - scaledH - dpToPx(128)).coerceAtLeast(dpToPx(60)).toFloat()
                 if (savedPopupX < 0f || savedPopupY < 0f) {
@@ -2509,15 +2517,18 @@ class MainActivity : AppCompatActivity() {
                 val px = savedPopupX.coerceIn(dpToPx(6).toFloat(), maxX)
                 val py = savedPopupY.coerceIn(dpToPx(56).toFloat(), maxY)
 
+                fullscreenBackdrop.visibility = View.GONE
+                fullscreenControlsHost.visibility = View.GONE
+
                 floatingVideoPopup.pivotX = 0f
                 floatingVideoPopup.pivotY = 0f
+                floatingVideoPopup.rotation = 0f
                 floatingVideoPopup.scaleX = scale
                 floatingVideoPopup.scaleY = scale
                 floatingVideoPopup.translationX = px
                 floatingVideoPopup.translationY = py
                 floatingVideoPopup.visibility = View.VISIBLE
 
-                // Position crisp 1:1 native popupControlsHost directly on top of the GPU-scaled video
                 val clp = popupControlsHost.layoutParams as FrameLayout.LayoutParams
                 if (clp.width != scaledW || clp.height != scaledH) {
                     clp.width = scaledW
@@ -2530,49 +2541,50 @@ class MainActivity : AppCompatActivity() {
 
                 normalVideoTouchOverlay.visibility = View.GONE
                 btnToggleFullscreen.visibility = View.GONE
-                fullscreenTouchCatcher.visibility = View.GONE
-                fullscreenControlsOverlay.visibility = View.GONE
             }
 
             nowPlayingOverlay.visibility == View.VISIBLE && isSongMode -> {
-                // Keep full 228dp hardware surface attached offscreen (translationX = -10000f) — ZERO resize or bringToFront!
-                updateStageLayoutSizeIfChanged(FrameLayout.LayoutParams.MATCH_PARENT, normalH)
+                fullscreenBackdrop.visibility = View.GONE
+                fullscreenControlsHost.visibility = View.GONE
+                popupControlsHost.visibility = View.GONE
+
                 floatingVideoPopup.pivotX = 0f
                 floatingVideoPopup.pivotY = 0f
+                floatingVideoPopup.rotation = 0f
                 floatingVideoPopup.scaleX = 1f
                 floatingVideoPopup.scaleY = 1f
                 floatingVideoPopup.translationX = -10000f
                 floatingVideoPopup.translationY = 0f
                 floatingVideoPopup.visibility = View.VISIBLE
 
-                popupControlsHost.visibility = View.GONE
                 normalVideoTouchOverlay.visibility = View.GONE
                 btnToggleFullscreen.visibility = View.GONE
-                fullscreenTouchCatcher.visibility = View.GONE
-                fullscreenControlsOverlay.visibility = View.GONE
             }
 
             nowPlayingOverlay.visibility == View.VISIBLE -> {
                 val topOffset = if (playerTopBar.height > 0) playerTopBar.height else dpToPx(48)
-                updateStageLayoutSizeIfChanged(FrameLayout.LayoutParams.MATCH_PARENT, normalH)
+                fullscreenBackdrop.visibility = View.GONE
+                fullscreenControlsHost.visibility = View.GONE
+                popupControlsHost.visibility = View.GONE
+
                 floatingVideoPopup.pivotX = 0f
                 floatingVideoPopup.pivotY = 0f
+                floatingVideoPopup.rotation = 0f
                 floatingVideoPopup.scaleX = 1f
                 floatingVideoPopup.scaleY = 1f
                 floatingVideoPopup.translationX = 0f
                 floatingVideoPopup.translationY = topOffset.toFloat()
                 floatingVideoPopup.visibility = View.VISIBLE
 
-                popupControlsHost.visibility = View.GONE
-                fullscreenTouchCatcher.visibility = View.GONE
-                fullscreenControlsOverlay.visibility = View.GONE
                 normalVideoTouchOverlay.visibility = View.VISIBLE
                 btnToggleFullscreen.setImageResource(R.drawable.ic_fullscreen)
                 btnToggleFullscreen.visibility = View.VISIBLE
             }
 
             else -> {
+                fullscreenBackdrop.visibility = View.GONE
                 floatingVideoPopup.visibility = View.GONE
+                fullscreenControlsHost.visibility = View.GONE
                 popupControlsHost.visibility = View.GONE
             }
         }
@@ -2580,6 +2592,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun setSongMode(songMode: Boolean) {
         isSongMode = songMode
+        val stageH = if (fixedStageHeightPx > 0) fixedStageHeightPx else dpToPx(228)
         if (songMode) {
             if (isVideoFullscreen) exitVideoFullscreen()
             btnModeSong.setBackgroundResource(R.drawable.bg_toggle_selected)
@@ -2587,57 +2600,42 @@ class MainActivity : AppCompatActivity() {
             btnModeVideo.background = null
             btnModeVideo.setTextColor(Color.parseColor("#BBBBBB"))
             songArtContainer.visibility = View.VISIBLE
-            setMediaStageHeight(dpToPx(228), 0f)
+            setMediaStageHeight(stageH, 0f)
         } else {
             btnModeVideo.setBackgroundResource(R.drawable.bg_toggle_selected)
             btnModeVideo.setTextColor(Color.WHITE)
             btnModeSong.background = null
             btnModeSong.setTextColor(Color.parseColor("#BBBBBB"))
             songArtContainer.visibility = View.GONE
-            if (!isVideoFullscreen) {
-                setMediaStageHeight(dpToPx(228), 0f)
-            }
+            setMediaStageHeight(stageH, 0f)
         }
         applyVideoStageMode()
     }
 
     private fun enterVideoFullscreen() {
         if (isVideoFullscreen) return
-        pendingFullscreenWasPlaying = isPlaying
         if (isSongMode) setSongMode(false)
         isInFloatingPopup = false
         isVideoFullscreen = true
         nowPlayingOverlay.visibility = View.VISIBLE
-        playerTopBar.visibility = View.GONE
-        playerUnifiedRecycler.visibility = View.GONE
-        setMediaStageHeight(0, 1f)
-
-        applyVideoStageMode()
-        showFsControlsTemporarily()
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         hideSystemBars()
-        scheduleResizeRecovery(resumePlayback = pendingFullscreenWasPlaying)
+        applyVideoStageMode()
+        showFsControlsTemporarily()
     }
 
     private fun exitVideoFullscreen() {
         if (!isVideoFullscreen) return
-        pendingFullscreenWasPlaying = isPlaying
         isVideoFullscreen = false
         uiHandler.removeCallbacks(hideFsControlsRunnable)
-        fullscreenTouchCatcher.visibility = View.GONE
         fullscreenControlsOverlay.visibility = View.GONE
-
-        playerTopBar.visibility = View.VISIBLE
-        playerUnifiedRecycler.visibility = View.VISIBLE
-        setMediaStageHeight(dpToPx(228), 0f)
+        fullscreenControlsHost.visibility = View.GONE
+        fullscreenBackdrop.visibility = View.GONE
 
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         showSystemBars()
         applyVideoStageMode()
-        scheduleResizeRecovery(resumePlayback = pendingFullscreenWasPlaying)
     }
 
     private fun showFsControlsTemporarily() {
@@ -2657,22 +2655,9 @@ class MainActivity : AppCompatActivity() {
         seekToSeconds(clamped)
     }
 
-    private fun scheduleResizeRecovery(resumePlayback: Boolean) {
-        pendingResizeRecoverRunnable?.let { uiHandler.removeCallbacks(it) }
-        val run = Runnable {
-            if (isFinishing || isDestroyed || currentTrack == null || isPlaybackDismissed) return@Runnable
-            applyVideoStageMode()
-            val shouldPlay = if (resumePlayback) "true" else "false"
-            evalPlayerJs("if(window.__ytRecoverAfterResize){ window.__ytRecoverAfterResize($shouldPlay); }")
-        }
-        pendingResizeRecoverRunnable = run
-        uiHandler.postDelayed(run, 520L)
-    }
-
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         applyVideoStageMode()
-        scheduleResizeRecovery(resumePlayback = pendingFullscreenWasPlaying || isPlaying)
     }
 
     private fun playNextTrack() {
@@ -2814,6 +2799,8 @@ class MainActivity : AppCompatActivity() {
 
         currentTrack = null
         videoBufferingSpinner.visibility = View.GONE
+        fullscreenBackdrop.visibility = View.GONE
+        fullscreenControlsHost.visibility = View.GONE
         floatingVideoPopup.visibility = View.GONE
         popupControlsHost.visibility = View.GONE
         nowPlayingOverlay.visibility = View.GONE

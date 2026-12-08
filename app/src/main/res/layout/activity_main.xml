@@ -4,7 +4,9 @@
     android:id="@+id/rootFrame"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#0F0F0F">
+    android:background="#0F0F0F"
+    android:clipChildren="false"
+    android:clipToPadding="false">
 
     <!-- ==================== 1. MAIN SHELL ==================== -->
     <LinearLayout
@@ -1088,7 +1090,17 @@
             android:paddingBottom="24dp" />
     </LinearLayout>
 
-    <!-- ==================== 3. HARDWARE-SAFE VIDEO STAGE HOST (NO ROUNDED CARD CLIPPING, GPU-SCALED POPUP) ==================== -->
+    <!-- ==================== 3. FULLSCREEN BLACK BACKDROP (BEHIND GPU-ROTATED VIDEO) ==================== -->
+    <View
+        android:id="@+id/fullscreenBackdrop"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#000000"
+        android:clickable="true"
+        android:focusable="true"
+        android:visibility="gone" />
+
+    <!-- ==================== 4. ZERO-RESIZE VIDEO STAGE HOST (NORMAL / GPU-FULLSCREEN / GPU-POPUP / SONG) ==================== -->
     <FrameLayout
         android:id="@+id/floatingVideoPopup"
         android:layout_width="match_parent"
@@ -1103,14 +1115,12 @@
             android:layout_height="match_parent"
             android:background="#000000">
 
-            <!-- Dedicated container for BackgroundWebView so it can be cleanly recycled if renderer ever stalls -->
             <FrameLayout
                 android:id="@+id/webViewContainer"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
                 android:background="#000000" />
 
-            <!-- Subtle buffering spinner shown while a new track loads -->
             <ProgressBar
                 android:id="@+id/videoBufferingSpinner"
                 android:layout_width="36dp"
@@ -1119,7 +1129,6 @@
                 android:indeterminateTint="#FF0033"
                 android:visibility="gone" />
 
-            <!-- Transparent touch interceptor for Normal Video mode: tap toggles play/pause, double-tap left/right seeks 10s -->
             <View
                 android:id="@+id/normalVideoTouchOverlay"
                 android:layout_width="match_parent"
@@ -1128,144 +1137,6 @@
                 android:clickable="true"
                 android:focusable="true"
                 android:visibility="gone" />
-
-            <View
-                android:id="@+id/fullscreenTouchCatcher"
-                android:layout_width="match_parent"
-                android:layout_height="match_parent"
-                android:background="#00000000"
-                android:clickable="true"
-                android:focusable="true"
-                android:visibility="gone" />
-
-            <RelativeLayout
-                android:id="@+id/fullscreenControlsOverlay"
-                android:layout_width="match_parent"
-                android:layout_height="match_parent"
-                android:background="#77000000"
-                android:clickable="true"
-                android:focusable="true"
-                android:padding="16dp"
-                android:visibility="gone">
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_alignParentTop="true"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal">
-
-                    <TextView
-                        android:id="@+id/fsTitle"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:ellipsize="end"
-                        android:maxLines="1"
-                        android:text="YT Player"
-                        android:textColor="#FFFFFF"
-                        android:textSize="16sp"
-                        android:textStyle="bold" />
-
-                    <ImageView
-                        android:id="@+id/btnFsExit"
-                        android:layout_width="42dp"
-                        android:layout_height="42dp"
-                        android:layout_marginStart="12dp"
-                        android:background="@drawable/bg_fullscreen_btn"
-                        android:padding="9dp"
-                        android:src="@drawable/ic_fullscreen_exit" />
-                </LinearLayout>
-
-                <LinearLayout
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_centerInParent="true"
-                    android:gravity="center"
-                    android:orientation="horizontal">
-
-                    <ImageView
-                        android:id="@+id/btnFsPrev"
-                        android:layout_width="48dp"
-                        android:layout_height="48dp"
-                        android:background="?android:attr/selectableItemBackgroundBorderless"
-                        android:padding="10dp"
-                        android:src="@drawable/ic_skip_previous" />
-
-                    <ImageView
-                        android:id="@+id/btnFsRewind"
-                        android:layout_width="54dp"
-                        android:layout_height="54dp"
-                        android:layout_marginStart="18dp"
-                        android:background="?android:attr/selectableItemBackgroundBorderless"
-                        android:padding="10dp"
-                        android:src="@drawable/ic_replay_10" />
-
-                    <ImageView
-                        android:id="@+id/btnFsPlayPause"
-                        android:layout_width="68dp"
-                        android:layout_height="68dp"
-                        android:layout_marginHorizontal="22dp"
-                        android:background="@drawable/bg_fullscreen_btn"
-                        android:padding="16dp"
-                        android:src="@drawable/ic_pause_white" />
-
-                    <ImageView
-                        android:id="@+id/btnFsForward"
-                        android:layout_width="54dp"
-                        android:layout_height="54dp"
-                        android:layout_marginEnd="18dp"
-                        android:background="?android:attr/selectableItemBackgroundBorderless"
-                        android:padding="10dp"
-                        android:src="@drawable/ic_forward_10" />
-
-                    <ImageView
-                        android:id="@+id/btnFsNext"
-                        android:layout_width="48dp"
-                        android:layout_height="48dp"
-                        android:background="?android:attr/selectableItemBackgroundBorderless"
-                        android:padding="10dp"
-                        android:src="@drawable/ic_skip_next" />
-                </LinearLayout>
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_alignParentBottom="true"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal"
-                    android:paddingHorizontal="4dp">
-
-                    <TextView
-                        android:id="@+id/fsCurrentTime"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="0:00"
-                        android:textColor="#FFFFFF"
-                        android:textSize="13sp"
-                        android:textStyle="bold" />
-
-                    <SeekBar
-                        android:id="@+id/fsSeekBar"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginHorizontal="8dp"
-                        android:layout_weight="1"
-                        android:max="1000"
-                        android:progressBackgroundTint="#66FFFFFF"
-                        android:progressTint="#EB1030"
-                        android:thumbTint="#FFFFFF" />
-
-                    <TextView
-                        android:id="@+id/fsTotalTime"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="0:00"
-                        android:textColor="#FFFFFF"
-                        android:textSize="13sp"
-                        android:textStyle="bold" />
-                </LinearLayout>
-            </RelativeLayout>
 
             <ImageView
                 android:id="@+id/btnToggleFullscreen"
@@ -1279,7 +1150,154 @@
         </FrameLayout>
     </FrameLayout>
 
-    <!-- ==================== 4. CRISP 1:1 FLOATING POPUP CONTROLS OVERLAY (SIBLING OVER GPU-SCALED VIDEO) ==================== -->
+    <!-- ==================== 5. CRISP 1:1 LANDSCAPE FULLSCREEN CONTROLS OVERLAY (SIBLING ROTATED 90 DEG) ==================== -->
+    <FrameLayout
+        android:id="@+id/fullscreenControlsHost"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:layout_gravity="top|start"
+        android:visibility="gone">
+
+        <View
+            android:id="@+id/fullscreenTouchCatcher"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="#00000000"
+            android:clickable="true"
+            android:focusable="true" />
+
+        <RelativeLayout
+            android:id="@+id/fullscreenControlsOverlay"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="#77000000"
+            android:clickable="true"
+            android:focusable="true"
+            android:paddingHorizontal="28dp"
+            android:paddingVertical="18dp"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_alignParentTop="true"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/fsTitle"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:ellipsize="end"
+                    android:maxLines="1"
+                    android:text="YT Player"
+                    android:textColor="#FFFFFF"
+                    android:textSize="16sp"
+                    android:textStyle="bold" />
+
+                <ImageView
+                    android:id="@+id/btnFsExit"
+                    android:layout_width="42dp"
+                    android:layout_height="42dp"
+                    android:layout_marginStart="12dp"
+                    android:background="@drawable/bg_fullscreen_btn"
+                    android:padding="9dp"
+                    android:src="@drawable/ic_fullscreen_exit" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_centerInParent="true"
+                android:gravity="center"
+                android:orientation="horizontal">
+
+                <ImageView
+                    android:id="@+id/btnFsPrev"
+                    android:layout_width="48dp"
+                    android:layout_height="48dp"
+                    android:background="?android:attr/selectableItemBackgroundBorderless"
+                    android:padding="10dp"
+                    android:src="@drawable/ic_skip_previous" />
+
+                <ImageView
+                    android:id="@+id/btnFsRewind"
+                    android:layout_width="54dp"
+                    android:layout_height="54dp"
+                    android:layout_marginStart="18dp"
+                    android:background="?android:attr/selectableItemBackgroundBorderless"
+                    android:padding="10dp"
+                    android:src="@drawable/ic_replay_10" />
+
+                <ImageView
+                    android:id="@+id/btnFsPlayPause"
+                    android:layout_width="68dp"
+                    android:layout_height="68dp"
+                    android:layout_marginHorizontal="22dp"
+                    android:background="@drawable/bg_fullscreen_btn"
+                    android:padding="16dp"
+                    android:src="@drawable/ic_pause_white" />
+
+                <ImageView
+                    android:id="@+id/btnFsForward"
+                    android:layout_width="54dp"
+                    android:layout_height="54dp"
+                    android:layout_marginEnd="18dp"
+                    android:background="?android:attr/selectableItemBackgroundBorderless"
+                    android:padding="10dp"
+                    android:src="@drawable/ic_forward_10" />
+
+                <ImageView
+                    android:id="@+id/btnFsNext"
+                    android:layout_width="48dp"
+                    android:layout_height="48dp"
+                    android:background="?android:attr/selectableItemBackgroundBorderless"
+                    android:padding="10dp"
+                    android:src="@drawable/ic_skip_next" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_alignParentBottom="true"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="4dp">
+
+                <TextView
+                    android:id="@+id/fsCurrentTime"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="0:00"
+                    android:textColor="#FFFFFF"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <SeekBar
+                    android:id="@+id/fsSeekBar"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginHorizontal="8dp"
+                    android:layout_weight="1"
+                    android:max="1000"
+                    android:progressBackgroundTint="#66FFFFFF"
+                    android:progressTint="#EB1030"
+                    android:thumbTint="#FFFFFF" />
+
+                <TextView
+                    android:id="@+id/fsTotalTime"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="0:00"
+                    android:textColor="#FFFFFF"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+        </RelativeLayout>
+    </FrameLayout>
+
+    <!-- ==================== 6. CRISP 1:1 FLOATING POPUP CONTROLS OVERLAY (SIBLING OVER GPU-SCALED VIDEO) ==================== -->
     <FrameLayout
         android:id="@+id/popupControlsHost"
         android:layout_width="200dp"
