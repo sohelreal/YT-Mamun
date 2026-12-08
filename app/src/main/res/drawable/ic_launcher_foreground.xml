@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Outer crimson metallic ring -->
+    <path
+        android:fillColor="#EB1030"
+        android:pathData="M54,20A34,34 0 1,0 88,54A34,34 0 0,0 54,20Z" />
+
+    <!-- Deep crimson inner bevel -->
+    <path
+        android:fillColor="#B90822"
+        android:pathData="M54,24A30,30 0 1,0 84,54A30,30 0 0,0 54,24Z" />
+
+    <!-- Obsidian vinyl center disc -->
+    <path
+        android:fillColor="#101016"
+        android:pathData="M54,28A26,26 0 1,0 80,54A26,26 0 0,0 54,28Z" />
+
+    <!-- Vinyl groove lines -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#383848"
+        android:strokeWidth="0.9"
+        android:pathData="M54,31A23,23 0 1,0 77,54A23,23 0 0,0 54,31Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#303040"
+        android:strokeWidth="0.8"
+        android:pathData="M54,34A20,20 0 1,0 74,54A20,20 0 0,0 54,34Z" />
+
+    <!-- Subtle glowing red equalizer bars -->
+    <path
+        android:fillColor="#FF2A4A"
+        android:pathData="M34,49h2.4v10h-2.4z" />
+    <path
+        android:fillColor="#FF2A4A"
+        android:pathData="M38.5,45h2.4v18h-2.4z" />
+    <path
+        android:fillColor="#FF2A4A"
+        android:pathData="M67.1,45h2.4v18h-2.4z" />
+    <path
+        android:fillColor="#FF2A4A"
+        android:pathData="M71.6,49h2.4v10h-2.4z" />
+
+    <!-- Crisp white Play triangle -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M46,42.5L67,54L46,65.5Z" />
+</vector>
