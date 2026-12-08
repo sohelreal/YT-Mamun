@@ -19,11 +19,13 @@ import android.util.LruCache
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -47,7 +49,6 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
-import com.google.android.material.card.MaterialCardView
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -114,6 +115,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var libraryRecycler: RecyclerView
 
     // Mini Player UI
+    private lateinit var miniProgressBar: ProgressBar
     private lateinit var miniPlayerBar: View
     private lateinit var miniThumb: ImageView
     private lateinit var miniTitle: TextView
@@ -135,12 +137,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var labelSearch: TextView
     private lateinit var labelLibrary: TextView
 
-    // Permanent Video Stage Host
+    // Hardware-Safe Video Stage Host + Sibling 1:1 Popup Controls
     private lateinit var rootFrame: FrameLayout
-    private lateinit var floatingVideoPopup: MaterialCardView
+    private lateinit var floatingVideoPopup: FrameLayout
     private lateinit var popupVideoSlot: FrameLayout
-    private lateinit var playerWebView: BackgroundWebView
+    private lateinit var webViewContainer: FrameLayout
+    private lateinit var videoBufferingSpinner: ProgressBar
     private lateinit var normalVideoTouchOverlay: View
+    private lateinit var popupControlsHost: FrameLayout
     private lateinit var popupDragOverlay: View
     private lateinit var btnPopupClose: ImageView
     private lateinit var btnPopupPlayPause: ImageView
@@ -157,6 +161,16 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fsSeekBar: SeekBar
     private lateinit var fsCurrentTime: TextView
     private lateinit var fsTotalTime: TextView
+
+    // Dynamically recyclable BackgroundWebView (prevents MediaCodec exhaustion & OOM hangs)
+    private var playerWebView: BackgroundWebView? = null
+    private var backgroundPlayEnabled = true
+    private var tracksPlayedOnCurrentWebView = 0
+    private var hasReceivedStateForCurrentTrack = false
+    private var hasRetriedCurrentTrack = false
+    private var lastOscillationReloadMs = 0L
+    private var lastStageLpWidth = -999
+    private var lastStageLpHeight = -999
 
     // Full-Screen Now Playing UI + Unified Player Header Views
     private lateinit var nowPlayingOverlay: View
@@ -246,10 +260,13 @@ class MainActivity : AppCompatActivity() {
     private var currentMixLabel: String = "Up Next"
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+    private var pendingFullscreenWasPlaying = false
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private var pendingResizeRecoverRunnable: Runnable? = null
     private var pendingSmartMixRunnable: Runnable? = null
+    private var pendingTrackLoadRunnable: Runnable? = null
+    private var pendingWatchdogRunnable: Runnable? = null
 
     private val hideFsControlsRunnable = Runnable {
         if (isVideoFullscreen && !isUserSeeking) {
@@ -259,7 +276,7 @@ class MainActivity : AppCompatActivity() {
 
     private val pendingNotifRunnable = Runnable {
         val t = currentTrack ?: return@Runnable
-        if (!isPlaying && !isPlaybackDismissed && playerWebView.backgroundPlayEnabled) {
+        if (!isPlaying && !isPlaybackDismissed && backgroundPlayEnabled) {
             lastNotifTitle = t.title
             lastNotifArtist = t.artist
             lastNotifPlaying = false
@@ -368,11 +385,11 @@ class MainActivity : AppCompatActivity() {
         })();
     """.trimIndent()
 
-    // Clean, ad-free, single-bar player script:
-    // - Hides ALL m.youtube.com AND desktop YouTube player controls (no 2nd playing bar / no duplicate fullscreen button)
-    // - Reliable autoplay on loadeddata/canplay + instant post-ad resume
-    // - Disables YouTube's built-in autonav so our Up Next queue controls transitions
-    // - Zero audio-focus fight: Chromium WebView owns AudioFocus natively
+    // Bulletproof, zero-white-box, zero-oscillation player script:
+    // - Forces pure #000 background on all root containers and hides ALL mobile YouTube UI, dialogs, and controls
+    // - Single-source play/pause (never fights mp.playVideo() against video.play())
+    // - Post-rotation oscillation detector asks Android for one clean decoder reset instead of looping start-stop
+    // - Exposes __ytTeardown() to release MediaCodec buffers cleanly before switching tracks
     private val playerEnhancerScript = """
         (function() {
             if (window.__playerEnhanced) return;
@@ -388,10 +405,11 @@ class MainActivity : AppCompatActivity() {
 
             const style = document.createElement('style');
             style.textContent = `
-                html, body {
+                html, body, ytm-app, #app, .page-container {
                     margin: 0 !important;
                     padding: 0 !important;
                     background: #000 !important;
+                    background-color: #000 !important;
                     overflow: hidden !important;
                     height: 100% !important;
                     width: 100% !important;
@@ -403,6 +421,11 @@ class MainActivity : AppCompatActivity() {
                 ytm-item-section-renderer,
                 ytm-engagement-panel-section-list-renderer,
                 ytm-comments-entry-point-header-renderer,
+                ytm-dialog,
+                tp-yt-paper-dialog,
+                ytm-mealbar-promo-renderer,
+                ytm-consent-bump-v2-renderer,
+                ytm-banner-promo-renderer,
                 .watch-below-the-player,
                 #player-control-container,
                 #player-control-overlay,
@@ -444,16 +467,24 @@ class MainActivity : AppCompatActivity() {
                 }
                 #player-container-id, .player-container, #movie_player, .html5-video-player, .html5-video-container {
                     position: fixed !important;
-                    inset: 0 !important;
+                    top: 0 !important;
+                    left: 0 !important;
+                    right: 0 !important;
+                    bottom: 0 !important;
                     width: 100vw !important;
                     height: 100vh !important;
+                    max-width: 100vw !important;
+                    max-height: 100vh !important;
                     background: #000 !important;
                 }
                 video, .video-stream, .html5-main-video {
                     position: fixed !important;
-                    inset: 0 !important;
+                    top: 0 !important;
+                    left: 0 !important;
                     width: 100vw !important;
                     height: 100vh !important;
+                    max-width: 100vw !important;
+                    max-height: 100vh !important;
                     object-fit: contain !important;
                     background: #000 !important;
                 }
@@ -493,7 +524,21 @@ class MainActivity : AppCompatActivity() {
             window.__endedFiredVid = '';
             window.__lastProgressSec = -1;
             window.__stalledTicks = 0;
-            window.__nudgeCount = 0;
+            window.__resizeGraceUntil = 0;
+            window.__oscillationPauses = [];
+
+            window.__ytTeardown = function() {
+                try {
+                    if (window.__ytAdTimer) clearInterval(window.__ytAdTimer);
+                    if (window.__ytSyncTimer) clearInterval(window.__ytSyncTimer);
+                    const v = getVideo();
+                    if (v) {
+                        v.pause();
+                        v.removeAttribute('src');
+                        v.load();
+                    }
+                } catch (e) {}
+            };
 
             window.__ytPlay = function() {
                 window.__userPaused = false;
@@ -509,6 +554,7 @@ class MainActivity : AppCompatActivity() {
                     if (mp && typeof mp.unMute === 'function') mp.unMute();
                     if (mp && typeof mp.playVideo === 'function') {
                         mp.playVideo();
+                        return;
                     }
                 } catch (e) {}
                 if (v && v.paused) {
@@ -519,10 +565,12 @@ class MainActivity : AppCompatActivity() {
             window.__ytPause = function() {
                 window.__userPaused = true;
                 window.__stalledTicks = 0;
+                window.__oscillationPauses = [];
                 const mp = getPlayer();
                 try {
                     if (mp && typeof mp.pauseVideo === 'function') {
                         mp.pauseVideo();
+                        return;
                     }
                 } catch (e) {}
                 const v = getVideo();
@@ -537,6 +585,7 @@ class MainActivity : AppCompatActivity() {
 
             window.__ytSeek = function(sec) {
                 window.__stalledTicks = 0;
+                window.__oscillationPauses = [];
                 const mp = getPlayer();
                 try {
                     if (mp && typeof mp.seekTo === 'function') {
@@ -549,8 +598,14 @@ class MainActivity : AppCompatActivity() {
             };
 
             window.__ytRecoverAfterResize = function(shouldPlay) {
+                window.__resizeGraceUntil = Date.now() + 8000;
+                window.__oscillationPauses = [];
                 const v = getVideo();
                 if (!v) return;
+                v.style.width = '100vw';
+                v.style.height = '100vh';
+                v.style.top = '0px';
+                v.style.left = '0px';
                 if (shouldPlay && !window.__userPaused && !v.ended && v.paused) {
                     window.__ytPlay();
                 }
@@ -640,7 +695,7 @@ class MainActivity : AppCompatActivity() {
                 video.playsInline = true;
 
                 const tryAutoStart = () => {
-                    if (!window.__userPaused && video.paused && !video.ended && window.__autoPlayAttempts < 5) {
+                    if (!window.__userPaused && video.paused && !video.ended && window.__autoPlayAttempts < 4) {
                         window.__autoPlayAttempts++;
                         window.__ytPlay();
                     }
@@ -653,10 +708,24 @@ class MainActivity : AppCompatActivity() {
                 });
                 video.addEventListener('playing', () => {
                     window.__stalledTicks = 0;
-                    window.__nudgeCount = 0;
                     pushStateNow(video);
                 });
-                video.addEventListener('pause', () => pushStateNow(video));
+                video.addEventListener('pause', () => {
+                    pushStateNow(video);
+                    // Detect post-rotation MediaCodec start-stop-start-stop oscillation ONLY during resize grace window
+                    const now = Date.now();
+                    if (!window.__userPaused && !video.ended && now < window.__resizeGraceUntil) {
+                        window.__oscillationPauses = window.__oscillationPauses.filter(t => now - t < 4500);
+                        window.__oscillationPauses.push(now);
+                        if (window.__oscillationPauses.length >= 2) {
+                            window.__oscillationPauses = [];
+                            window.__resizeGraceUntil = 0;
+                            if (window.PlayerBridge && window.PlayerBridge.onDecoderOscillation && isFinite(video.currentTime)) {
+                                window.PlayerBridge.onDecoderOscillation(video.currentTime);
+                            }
+                        }
+                    }
+                });
                 video.addEventListener('ended', () => pushStateNow(video));
             }
 
@@ -671,33 +740,28 @@ class MainActivity : AppCompatActivity() {
                     window.__userPaused = false;
                     window.__autoPlayAttempts = 0;
                     window.__stalledTicks = 0;
-                    window.__nudgeCount = 0;
+                    window.__oscillationPauses = [];
                     window.__lastProgressSec = -1;
                 }
 
-                if (video.paused && !window.__userPaused && !video.ended && video.readyState >= 2 && window.__autoPlayAttempts < 4) {
+                if (video.paused && !window.__userPaused && !video.ended && video.readyState >= 2 && window.__autoPlayAttempts < 3) {
                     window.__autoPlayAttempts++;
                     window.__ytPlay();
                 }
 
-                // True freeze recovery: only if unpaused & buffered (readyState >= 3) yet currentTime hasn't moved for 6 seconds
+                // True freeze check after 6s with no progress while unpaused & buffered
                 const cur = isFinite(video.currentTime) ? video.currentTime : 0;
                 if (!video.paused && !video.ended && video.readyState >= 3) {
                     if (Math.abs(cur - window.__lastProgressSec) < 0.05) {
                         window.__stalledTicks++;
                         if (window.__stalledTicks >= 6) {
                             window.__stalledTicks = 0;
-                            if (window.__nudgeCount < 2) {
-                                window.__nudgeCount++;
-                                try {
-                                    video.currentTime = Math.max(0, cur - 0.1);
-                                    video.play().catch(() => {});
-                                } catch (e) {}
+                            if (window.PlayerBridge && window.PlayerBridge.onDecoderOscillation) {
+                                window.PlayerBridge.onDecoderOscillation(cur);
                             }
                         }
                     } else {
                         window.__stalledTicks = 0;
-                        window.__nudgeCount = 0;
                     }
                 } else {
                     window.__stalledTicks = 0;
@@ -707,8 +771,10 @@ class MainActivity : AppCompatActivity() {
                 pushStateNow(video);
             }
 
-            setInterval(neutralizeAds, 1200);
-            setInterval(syncTick, 900);
+            if (window.__ytAdTimer) clearInterval(window.__ytAdTimer);
+            if (window.__ytSyncTimer) clearInterval(window.__ytSyncTimer);
+            window.__ytAdTimer = setInterval(neutralizeAds, 1200);
+            window.__ytSyncTimer = setInterval(syncTick, 1000);
         })();
     """.trimIndent()
 
@@ -742,6 +808,12 @@ class MainActivity : AppCompatActivity() {
                     return@runOnUiThread
                 }
 
+                hasReceivedStateForCurrentTrack = true
+                pendingWatchdogRunnable?.let { uiHandler.removeCallbacks(it) }
+                if (playing || durationSec > 0) {
+                    videoBufferingSpinner.visibility = View.GONE
+                }
+
                 isPlaying = playing
                 currentPositionSec = currentSec
                 currentDurationSec = durationSec
@@ -772,6 +844,7 @@ class MainActivity : AppCompatActivity() {
                     val curFmt = formatTime(curSecInt)
                     val totFmt = formatTime(durSecInt)
                     playerSeekBar.progress = progress
+                    miniProgressBar.progress = progress
                     txtCurrentTime.text = curFmt
                     txtTotalTime.text = totFmt
                     fsSeekBar.progress = progress
@@ -786,7 +859,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 val notifTrack = currentTrack
-                if (playerWebView.backgroundPlayEnabled && notifTrack != null && !isPlaybackDismissed &&
+                if (backgroundPlayEnabled && notifTrack != null && !isPlaybackDismissed &&
                     (notifTrack.title != lastNotifTitle || notifTrack.artist != lastNotifArtist || lastNotifPlaying != playing)
                 ) {
                     uiHandler.removeCallbacks(pendingNotifRunnable)
@@ -803,6 +876,21 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun onDecoderOscillation(positionSec: Double) {
+            runOnUiThread {
+                val now = System.currentTimeMillis()
+                if (now - lastOscillationReloadMs < 12_000L) return@runOnUiThread
+                lastOscillationReloadMs = now
+                val track = currentTrack ?: return@runOnUiThread
+                if (isPlaybackDismissed) return@runOnUiThread
+                val sec = positionSec.toInt().coerceAtLeast(0)
+                // Clean WebView decoder recycle at exact timestamp — permanently breaks start-stop loops
+                recyclePlayerWebView()
+                loadVideoUrlCleanly(track.videoId, sec)
+            }
+        }
+
+        @JavascriptInterface
         fun onTrackEnded() {
             runOnUiThread {
                 val vid = currentTrack?.videoId ?: return@runOnUiThread
@@ -814,10 +902,7 @@ class MainActivity : AppCompatActivity() {
                     refreshListenAgainShelfIfHome()
                 }
                 if (isRepeatOn) {
-                    playerWebView.evaluateJavascript(
-                        "(function(){ const v=document.querySelector('video'); if(v){ v.currentTime=0; v.play(); } })();",
-                        null
-                    )
+                    evalPlayerJs("(function(){ const v=document.querySelector('video'); if(v){ v.currentTime=0; v.play(); } })();")
                 } else {
                     playNextTrack()
                 }
@@ -833,7 +918,7 @@ class MainActivity : AppCompatActivity() {
         bindViews()
         loadPersistedLists()
         requestNotificationPermissionIfNeeded()
-        setupPlayerWebView()
+        createAndAttachPlayerWebView()
         setupTopBarAndTabs()
         setupHomeChips()
         setupExploreChips()
@@ -865,6 +950,9 @@ class MainActivity : AppCompatActivity() {
         uiHandler.removeCallbacks(pendingNotifRunnable)
         pendingResizeRecoverRunnable?.let { uiHandler.removeCallbacks(it) }
         pendingSmartMixRunnable?.let { uiHandler.removeCallbacks(it) }
+        pendingTrackLoadRunnable?.let { uiHandler.removeCallbacks(it) }
+        pendingWatchdogRunnable?.let { uiHandler.removeCallbacks(it) }
+        destroyPlayerWebView()
         MediaPlaybackService.onControlAction = null
         stopService(Intent(this, MediaPlaybackService::class.java))
         getSystemService(NotificationManager::class.java)?.cancel(MediaPlaybackService.NOTIFICATION_ID)
@@ -881,6 +969,182 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
         }
     }
+
+    private fun evalPlayerJs(script: String) {
+        try {
+            playerWebView?.evaluateJavascript(script, null)
+        } catch (_: Exception) {
+        }
+    }
+
+    // ==================== RECYCLABLE HARDWARE-SAFE PLAYER WEBVIEW ====================
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createAndAttachPlayerWebView() {
+        destroyPlayerWebView()
+        val wv = BackgroundWebView(this).apply {
+            backgroundPlayEnabled = this@MainActivity.backgroundPlayEnabled
+            setBackgroundColor(Color.BLACK)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            // IMPORTANT: Do NOT set LAYER_TYPE_HARDWARE on WebView! Window is already hardware-accelerated.
+        }
+        try {
+            CookieManager.getInstance().setAcceptCookie(true)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
+        } catch (_: Exception) {
+        }
+        wv.addJavascriptInterface(PlayerBridge(), "PlayerBridge")
+        configureCommonWebSettings(wv.settings)
+
+        wv.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                val url = request?.url?.toString() ?: return null
+                if (adUrlPatterns.any { url.contains(it, ignoreCase = true) }) {
+                    return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                }
+                return super.shouldInterceptRequest(view, request)
+            }
+
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val url = request?.url?.toString() ?: return false
+                if (url.startsWith("intent://") || url.startsWith("vnd.youtube")) return true
+                return false
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                if (url != null && url.contains("youtube.com/watch")) {
+                    view?.evaluateJavascript(playerEnhancerScript, null)
+                }
+            }
+
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                // Renderer process crashed or was OOM-killed: recover automatically without freezing the app!
+                if (view != playerWebView) return true
+                runOnUiThread {
+                    val activeTrack = currentTrack
+                    val resumeSec = currentPositionSec.toInt().coerceAtLeast(0)
+                    recyclePlayerWebView()
+                    if (activeTrack != null && !isPlaybackDismissed) {
+                        loadVideoUrlCleanly(activeTrack.videoId, resumeSec)
+                    }
+                }
+                return true
+            }
+        }
+
+        wv.webChromeClient = object : WebChromeClient() {
+            override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                if (customView != null) {
+                    callback?.onCustomViewHidden()
+                    return
+                }
+                customView = view
+                customViewCallback = callback
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                hideSystemBars()
+                (window.decorView as FrameLayout).addView(
+                    customView,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                )
+            }
+
+            override fun onHideCustomView() {
+                if (customView == null) return
+                (window.decorView as FrameLayout).removeView(customView)
+                customView = null
+                customViewCallback?.onCustomViewHidden()
+                evalPlayerJs("(function(){ if(document.fullscreenElement){ document.exitFullscreen(); } const v=document.querySelector('video'); if(v && v.webkitExitFullscreen){ v.webkitExitFullscreen(); } })();")
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                showSystemBars()
+            }
+        }
+
+        webViewContainer.removeAllViews()
+        webViewContainer.addView(wv)
+        playerWebView = wv
+        tracksPlayedOnCurrentWebView = 0
+    }
+
+    private fun destroyPlayerWebView() {
+        val wv = playerWebView ?: return
+        playerWebView = null
+        try {
+            wv.evaluateJavascript("if(window.__ytTeardown){ window.__ytTeardown(); }", null)
+        } catch (_: Exception) {
+        }
+        try {
+            wv.stopLoading()
+            wv.loadUrl("about:blank")
+            wv.clearHistory()
+            wv.removeJavascriptInterface("PlayerBridge")
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            wv.destroy()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun recyclePlayerWebView() {
+        createAndAttachPlayerWebView()
+    }
+
+    private fun loadVideoUrlCleanly(videoId: String, startSec: Int) {
+        val wv = playerWebView ?: run {
+            createAndAttachPlayerWebView()
+            playerWebView
+        } ?: return
+
+        hasReceivedStateForCurrentTrack = false
+        videoBufferingSpinner.visibility = View.VISIBLE
+        pendingTrackLoadRunnable?.let { uiHandler.removeCallbacks(it) }
+        pendingWatchdogRunnable?.let { uiHandler.removeCallbacks(it) }
+
+        val targetUrl = if (startSec > 0) {
+            "https://m.youtube.com/watch?v=$videoId&t=${startSec}s"
+        } else {
+            "https://m.youtube.com/watch?v=$videoId"
+        }
+
+        // Release previous video element & timers before navigating so MediaCodec slots never leak
+        try {
+            wv.evaluateJavascript("if(window.__ytTeardown){ window.__ytTeardown(); }", null)
+            wv.stopLoading()
+            wv.clearHistory()
+            wv.onResume()
+            wv.resumeTimers()
+        } catch (_: Exception) {
+        }
+
+        val loadTask = Runnable {
+            if (isFinishing || isDestroyed || currentTrack?.videoId != videoId) return@Runnable
+            playerWebView?.loadUrl(targetUrl)
+        }
+        pendingTrackLoadRunnable = loadTask
+        uiHandler.postDelayed(loadTask, 80L)
+
+        // 10-second Watchdog: if WebView fails to start playing this track, recycle WebView & retry once
+        val watchdog = Runnable {
+            if (isFinishing || isDestroyed || isPlaybackDismissed) return@Runnable
+            val active = currentTrack ?: return@Runnable
+            if (active.videoId == videoId && !hasReceivedStateForCurrentTrack && !hasRetriedCurrentTrack) {
+                hasRetriedCurrentTrack = true
+                recyclePlayerWebView()
+                loadVideoUrlCleanly(videoId, startSec)
+            }
+        }
+        pendingWatchdogRunnable = watchdog
+        uiHandler.postDelayed(watchdog, 10_000L)
+    }
+
+    // ==================== VIEW BINDING ====================
 
     private fun bindViews() {
         headerTitleText = findViewById(R.id.headerTitleText)
@@ -926,6 +1190,7 @@ class MainActivity : AppCompatActivity() {
         libraryRecycler = findViewById(R.id.libraryRecycler)
 
         // Mini Player
+        miniProgressBar = findViewById(R.id.miniProgressBar)
         miniPlayerBar = findViewById(R.id.miniPlayerBar)
         miniThumb = findViewById(R.id.miniThumb)
         miniTitle = findViewById(R.id.miniTitle)
@@ -947,12 +1212,14 @@ class MainActivity : AppCompatActivity() {
         labelSearch = findViewById(R.id.labelSearch)
         labelLibrary = findViewById(R.id.labelLibrary)
 
-        // Permanent Video Stage Host
+        // Hardware-Safe Video Stage Host + Sibling Popup Controls
         rootFrame = findViewById(R.id.rootFrame)
         floatingVideoPopup = findViewById(R.id.floatingVideoPopup)
         popupVideoSlot = findViewById(R.id.popupVideoSlot)
-        playerWebView = findViewById(R.id.playerWebView)
+        webViewContainer = findViewById(R.id.webViewContainer)
+        videoBufferingSpinner = findViewById(R.id.videoBufferingSpinner)
         normalVideoTouchOverlay = findViewById(R.id.normalVideoTouchOverlay)
+        popupControlsHost = findViewById(R.id.popupControlsHost)
         popupDragOverlay = findViewById(R.id.popupDragOverlay)
         btnPopupClose = findViewById(R.id.btnPopupClose)
         btnPopupPlayPause = findViewById(R.id.btnPopupPlayPause)
@@ -985,7 +1252,6 @@ class MainActivity : AppCompatActivity() {
         playerUnifiedRecycler.setItemViewCacheSize(10)
         playerUnifiedRecycler.itemAnimator = null
 
-        // Inflate Player Header strictly AFTER LayoutManager is attached
         playerHeaderView = layoutInflater.inflate(R.layout.item_player_header, playerUnifiedRecycler, false)
         playerSeekBar = playerHeaderView.findViewById(R.id.playerSeekBar)
         txtCurrentTime = playerHeaderView.findViewById(R.id.txtCurrentTime)
@@ -1643,77 +1909,7 @@ class MainActivity : AppCompatActivity() {
         btnClearHistory.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
     }
 
-    // ==================== PLAYER WEBVIEW & PLAYBACK ====================
-
-    @SuppressLint("SetJavaScriptEnabled")
-    private fun setupPlayerWebView() {
-        try {
-            CookieManager.getInstance().setAcceptCookie(true)
-            CookieManager.getInstance().setAcceptThirdPartyCookies(playerWebView, true)
-        } catch (_: Exception) {
-        }
-        playerWebView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
-        playerWebView.addJavascriptInterface(PlayerBridge(), "PlayerBridge")
-        configureCommonWebSettings(playerWebView.settings)
-
-        playerWebView.webViewClient = object : WebViewClient() {
-            override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-                val url = request?.url?.toString() ?: return null
-                if (adUrlPatterns.any { url.contains(it, ignoreCase = true) }) {
-                    return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
-                }
-                return super.shouldInterceptRequest(view, request)
-            }
-
-            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                val url = request?.url?.toString() ?: return false
-                if (url.startsWith("intent://") || url.startsWith("vnd.youtube")) return true
-                return false
-            }
-
-            override fun onPageFinished(view: WebView?, url: String?) {
-                super.onPageFinished(view, url)
-                if (url != null && url.contains("youtube.com/watch")) {
-                    view?.evaluateJavascript(playerEnhancerScript, null)
-                }
-            }
-        }
-
-        playerWebView.webChromeClient = object : WebChromeClient() {
-            override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
-                if (customView != null) {
-                    callback?.onCustomViewHidden()
-                    return
-                }
-                customView = view
-                customViewCallback = callback
-                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                hideSystemBars()
-                (window.decorView as FrameLayout).addView(
-                    customView,
-                    FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.MATCH_PARENT,
-                        FrameLayout.LayoutParams.MATCH_PARENT
-                    )
-                )
-            }
-
-            override fun onHideCustomView() {
-                if (customView == null) return
-                (window.decorView as FrameLayout).removeView(customView)
-                customView = null
-                customViewCallback?.onCustomViewHidden()
-                playerWebView.evaluateJavascript(
-                    "(function(){ if(document.fullscreenElement){ document.exitFullscreen(); } const v=document.querySelector('video'); if(v && v.webkitExitFullscreen){ v.webkitExitFullscreen(); } })();",
-                    null
-                )
-                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                showSystemBars()
-            }
-        }
-    }
+    // ==================== WEB SETTINGS & GESTURES ====================
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun configureCommonWebSettings(settings: WebSettings) {
@@ -1777,8 +1973,9 @@ class MainActivity : AppCompatActivity() {
         setupNormalVideoTapGestures()
 
         btnBgPlayToggle.setOnClickListener {
-            playerWebView.backgroundPlayEnabled = !playerWebView.backgroundPlayEnabled
-            if (playerWebView.backgroundPlayEnabled) {
+            backgroundPlayEnabled = !backgroundPlayEnabled
+            playerWebView?.backgroundPlayEnabled = backgroundPlayEnabled
+            if (backgroundPlayEnabled) {
                 btnBgPlayToggle.setColorFilter(Color.parseColor("#4CAF50"))
                 Toast.makeText(this, "Background audio play ON", Toast.LENGTH_SHORT).show()
             } else {
@@ -1845,6 +2042,7 @@ class MainActivity : AppCompatActivity() {
                 if (currentDurationSec > 0 && seekBar != null) {
                     val targetSec = (seekBar.progress / 1000.0) * currentDurationSec
                     playerSeekBar.progress = seekBar.progress
+                    miniProgressBar.progress = seekBar.progress
                     seekToSeconds(targetSec)
                 }
                 showFsControlsTemporarily()
@@ -1867,6 +2065,7 @@ class MainActivity : AppCompatActivity() {
                 isUserSeeking = false
                 if (currentDurationSec > 0 && seekBar != null) {
                     val targetSec = (seekBar.progress / 1000.0) * currentDurationSec
+                    miniProgressBar.progress = seekBar.progress
                     seekToSeconds(targetSec)
                 }
             }
@@ -2075,6 +2274,7 @@ class MainActivity : AppCompatActivity() {
     ) {
         isPlaybackDismissed = false
         isPlaying = false
+        hasRetriedCurrentTrack = false
         currentPositionSec = startSec.toDouble()
         currentDurationSec = 0.0
         lastNotifPlaying = null
@@ -2110,6 +2310,7 @@ class MainActivity : AppCompatActivity() {
         loadThumbnailInto(track.highResThumbUrl, playerAlbumArt)
 
         playerSeekBar.progress = 0
+        miniProgressBar.progress = 0
         fsSeekBar.progress = 0
         txtCurrentTime.text = "0:00"
         txtTotalTime.text = "0:00"
@@ -2127,16 +2328,14 @@ class MainActivity : AppCompatActivity() {
         activePlayerTab = PlayerTab.UP_NEXT
         selectPlayerTabUiOnly(PlayerTab.UP_NEXT)
 
-        // Start video loading immediately with 100% network priority (Chromium manages AudioFocus natively)
-        playerWebView.stopLoading()
-        playerWebView.onResume()
-        playerWebView.resumeTimers()
-        val targetUrl = if (startSec > 0) {
-            "https://m.youtube.com/watch?v=${track.videoId}&t=${startSec}s"
-        } else {
-            "https://m.youtube.com/watch?v=${track.videoId}"
+        // Preventive WebView recycling every 6 tracks prevents Chromium MediaCodec & heap exhaustion!
+        tracksPlayedOnCurrentWebView++
+        if (playerWebView == null || tracksPlayedOnCurrentWebView >= 6) {
+            recyclePlayerWebView()
+            tracksPlayedOnCurrentWebView = 1
         }
-        playerWebView.loadUrl(targetUrl)
+
+        loadVideoUrlCleanly(track.videoId, startSec)
 
         if (rebuildSmartMix) {
             scheduleSmartPlaylistBuild(track)
@@ -2232,140 +2431,149 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== VIDEO STAGE & SONG / FULLSCREEN / POPUP MODES ====================
+    // ==================== HARDWARE-SAFE VIDEO STAGE (GPU-SCALED POPUP, ZERO bringToFront) ====================
 
     private fun setMediaStageHeight(heightPx: Int, weight: Float) {
         val lp = mediaStageContainer.layoutParams as LinearLayout.LayoutParams
-        lp.height = heightPx
-        lp.weight = weight
-        mediaStageContainer.layoutParams = lp
+        if (lp.height != heightPx || lp.weight != weight) {
+            lp.height = heightPx
+            lp.weight = weight
+            mediaStageContainer.layoutParams = lp
+        }
+    }
+
+    private fun updateStageLayoutSizeIfChanged(targetWidth: Int, targetHeight: Int) {
+        if (lastStageLpWidth == targetWidth && lastStageLpHeight == targetHeight) return
+        lastStageLpWidth = targetWidth
+        lastStageLpHeight = targetHeight
+        val lp = floatingVideoPopup.layoutParams as FrameLayout.LayoutParams
+        lp.width = targetWidth
+        lp.height = targetHeight
+        lp.setMargins(0, 0, 0, 0)
+        floatingVideoPopup.layoutParams = lp
+    }
+
+    private fun computePopupScaleAndBounds(): Triple<Float, Int, Int> {
+        val fullW = if (rootFrame.width > 0) rootFrame.width else resources.displayMetrics.widthPixels
+        val fullH = dpToPx(228)
+        val scale = 0.50f
+        val scaledW = (fullW * scale).toInt().coerceAtLeast(dpToPx(168))
+        val scaledH = (fullH * scale).toInt().coerceAtLeast(dpToPx(104))
+        return Triple(scale, scaledW, scaledH)
     }
 
     private fun applyVideoStageMode() {
-        val lp = floatingVideoPopup.layoutParams as FrameLayout.LayoutParams
         val hasTrack = currentTrack != null && !isPlaybackDismissed
-
         if (!hasTrack) {
             floatingVideoPopup.visibility = View.GONE
+            popupControlsHost.visibility = View.GONE
             return
         }
 
+        val normalH = dpToPx(228)
+
         when {
             isVideoFullscreen -> {
-                lp.width = FrameLayout.LayoutParams.MATCH_PARENT
-                lp.height = FrameLayout.LayoutParams.MATCH_PARENT
-                lp.setMargins(0, 0, 0, 0)
-                floatingVideoPopup.layoutParams = lp
-                floatingVideoPopup.x = 0f
-                floatingVideoPopup.y = 0f
-                floatingVideoPopup.alpha = 1f
-                floatingVideoPopup.radius = 0f
-                floatingVideoPopup.strokeWidth = 0
-                floatingVideoPopup.cardElevation = 0f
+                updateStageLayoutSizeIfChanged(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+                floatingVideoPopup.pivotX = 0f
+                floatingVideoPopup.pivotY = 0f
+                floatingVideoPopup.scaleX = 1f
+                floatingVideoPopup.scaleY = 1f
+                floatingVideoPopup.translationX = 0f
+                floatingVideoPopup.translationY = 0f
                 floatingVideoPopup.visibility = View.VISIBLE
-                floatingVideoPopup.bringToFront()
 
+                popupControlsHost.visibility = View.GONE
                 normalVideoTouchOverlay.visibility = View.GONE
                 btnToggleFullscreen.visibility = View.GONE
-                popupDragOverlay.visibility = View.GONE
-                btnPopupClose.visibility = View.GONE
-                btnPopupPlayPause.visibility = View.GONE
                 fullscreenTouchCatcher.visibility = View.VISIBLE
-                fullscreenTouchCatcher.bringToFront()
-                fullscreenControlsOverlay.bringToFront()
             }
 
             isInFloatingPopup -> {
-                val popupW = dpToPx(208)
-                val popupH = dpToPx(118)
-                lp.width = popupW
-                lp.height = popupH
-                lp.setMargins(0, 0, 0, 0)
-                floatingVideoPopup.layoutParams = lp
-                floatingVideoPopup.alpha = 1f
-                floatingVideoPopup.radius = dpToPx(10).toFloat()
-                floatingVideoPopup.strokeWidth = dpToPx(1)
-                floatingVideoPopup.cardElevation = dpToPx(6).toFloat()
-                floatingVideoPopup.visibility = View.VISIBLE
-                floatingVideoPopup.bringToFront()
+                // Keep exact MATCH_PARENT x 228dp layout size and GPU-scale down to 50%!
+                // Zero WebView resize, zero MediaCodec reallocation, zero white box, zero pause!
+                updateStageLayoutSizeIfChanged(FrameLayout.LayoutParams.MATCH_PARENT, normalH)
+                val (scale, scaledW, scaledH) = computePopupScaleAndBounds()
 
-                val maxX = (rootFrame.width - popupW - dpToPx(10)).coerceAtLeast(dpToPx(10)).toFloat()
-                val maxY = (rootFrame.height - popupH - dpToPx(128)).coerceAtLeast(dpToPx(64)).toFloat()
+                val rootW = if (rootFrame.width > 0) rootFrame.width else resources.displayMetrics.widthPixels
+                val rootH = if (rootFrame.height > 0) rootFrame.height else resources.displayMetrics.heightPixels
+                val maxX = (rootW - scaledW - dpToPx(10)).coerceAtLeast(dpToPx(8)).toFloat()
+                val maxY = (rootH - scaledH - dpToPx(128)).coerceAtLeast(dpToPx(60)).toFloat()
                 if (savedPopupX < 0f || savedPopupY < 0f) {
                     savedPopupX = maxX
                     savedPopupY = maxY
                 }
-                floatingVideoPopup.x = savedPopupX.coerceIn(0f, maxX)
-                floatingVideoPopup.y = savedPopupY.coerceIn(0f, maxY)
+                val px = savedPopupX.coerceIn(dpToPx(6).toFloat(), maxX)
+                val py = savedPopupY.coerceIn(dpToPx(56).toFloat(), maxY)
+
+                floatingVideoPopup.pivotX = 0f
+                floatingVideoPopup.pivotY = 0f
+                floatingVideoPopup.scaleX = scale
+                floatingVideoPopup.scaleY = scale
+                floatingVideoPopup.translationX = px
+                floatingVideoPopup.translationY = py
+                floatingVideoPopup.visibility = View.VISIBLE
+
+                // Position crisp 1:1 native popupControlsHost directly on top of the GPU-scaled video
+                val clp = popupControlsHost.layoutParams as FrameLayout.LayoutParams
+                if (clp.width != scaledW || clp.height != scaledH) {
+                    clp.width = scaledW
+                    clp.height = scaledH
+                    popupControlsHost.layoutParams = clp
+                }
+                popupControlsHost.translationX = px
+                popupControlsHost.translationY = py
+                popupControlsHost.visibility = View.VISIBLE
 
                 normalVideoTouchOverlay.visibility = View.GONE
                 btnToggleFullscreen.visibility = View.GONE
                 fullscreenTouchCatcher.visibility = View.GONE
                 fullscreenControlsOverlay.visibility = View.GONE
-                popupDragOverlay.visibility = View.VISIBLE
-                btnPopupClose.visibility = View.VISIBLE
-                btnPopupPlayPause.visibility = View.VISIBLE
-                popupDragOverlay.bringToFront()
-                btnPopupClose.bringToFront()
-                btnPopupPlayPause.bringToFront()
             }
 
             nowPlayingOverlay.visibility == View.VISIBLE && isSongMode -> {
-                val topOffset = if (playerTopBar.height > 0) playerTopBar.height else dpToPx(48)
-                lp.width = FrameLayout.LayoutParams.MATCH_PARENT
-                lp.height = dpToPx(228)
-                lp.setMargins(0, 0, 0, 0)
-                floatingVideoPopup.layoutParams = lp
-                floatingVideoPopup.x = 0f
-                floatingVideoPopup.y = topOffset.toFloat()
-                floatingVideoPopup.alpha = 0f
-                floatingVideoPopup.radius = 0f
-                floatingVideoPopup.strokeWidth = 0
-                floatingVideoPopup.cardElevation = 0f
+                // Keep full 228dp hardware surface attached offscreen (translationX = -10000f) — ZERO resize or bringToFront!
+                updateStageLayoutSizeIfChanged(FrameLayout.LayoutParams.MATCH_PARENT, normalH)
+                floatingVideoPopup.pivotX = 0f
+                floatingVideoPopup.pivotY = 0f
+                floatingVideoPopup.scaleX = 1f
+                floatingVideoPopup.scaleY = 1f
+                floatingVideoPopup.translationX = -10000f
+                floatingVideoPopup.translationY = 0f
                 floatingVideoPopup.visibility = View.VISIBLE
 
+                popupControlsHost.visibility = View.GONE
                 normalVideoTouchOverlay.visibility = View.GONE
                 btnToggleFullscreen.visibility = View.GONE
-                popupDragOverlay.visibility = View.GONE
-                btnPopupClose.visibility = View.GONE
-                btnPopupPlayPause.visibility = View.GONE
                 fullscreenTouchCatcher.visibility = View.GONE
                 fullscreenControlsOverlay.visibility = View.GONE
-
-                nowPlayingOverlay.bringToFront()
             }
 
             nowPlayingOverlay.visibility == View.VISIBLE -> {
                 val topOffset = if (playerTopBar.height > 0) playerTopBar.height else dpToPx(48)
-                lp.width = FrameLayout.LayoutParams.MATCH_PARENT
-                lp.height = dpToPx(228)
-                lp.setMargins(0, 0, 0, 0)
-                floatingVideoPopup.layoutParams = lp
-                floatingVideoPopup.x = 0f
-                floatingVideoPopup.y = topOffset.toFloat()
-                floatingVideoPopup.alpha = 1f
-                floatingVideoPopup.radius = 0f
-                floatingVideoPopup.strokeWidth = 0
-                floatingVideoPopup.cardElevation = 0f
+                updateStageLayoutSizeIfChanged(FrameLayout.LayoutParams.MATCH_PARENT, normalH)
+                floatingVideoPopup.pivotX = 0f
+                floatingVideoPopup.pivotY = 0f
+                floatingVideoPopup.scaleX = 1f
+                floatingVideoPopup.scaleY = 1f
+                floatingVideoPopup.translationX = 0f
+                floatingVideoPopup.translationY = topOffset.toFloat()
                 floatingVideoPopup.visibility = View.VISIBLE
-                floatingVideoPopup.bringToFront()
 
-                popupDragOverlay.visibility = View.GONE
-                btnPopupClose.visibility = View.GONE
-                btnPopupPlayPause.visibility = View.GONE
+                popupControlsHost.visibility = View.GONE
                 fullscreenTouchCatcher.visibility = View.GONE
                 fullscreenControlsOverlay.visibility = View.GONE
-
-                // Transparent native touch layer blocks m.youtube.com controls from ever appearing
                 normalVideoTouchOverlay.visibility = View.VISIBLE
-                normalVideoTouchOverlay.bringToFront()
                 btnToggleFullscreen.setImageResource(R.drawable.ic_fullscreen)
                 btnToggleFullscreen.visibility = View.VISIBLE
-                btnToggleFullscreen.bringToFront()
             }
 
             else -> {
                 floatingVideoPopup.visibility = View.GONE
+                popupControlsHost.visibility = View.GONE
             }
         }
     }
@@ -2395,7 +2603,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun enterVideoFullscreen() {
         if (isVideoFullscreen) return
-        val wasPlaying = isPlaying
+        pendingFullscreenWasPlaying = isPlaying
         if (isSongMode) setSongMode(false)
         isInFloatingPopup = false
         isVideoFullscreen = true
@@ -2410,12 +2618,12 @@ class MainActivity : AppCompatActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         hideSystemBars()
-        scheduleResizeRecovery(resumePlayback = wasPlaying)
+        scheduleResizeRecovery(resumePlayback = pendingFullscreenWasPlaying)
     }
 
     private fun exitVideoFullscreen() {
         if (!isVideoFullscreen) return
-        val wasPlaying = isPlaying
+        pendingFullscreenWasPlaying = isPlaying
         isVideoFullscreen = false
         uiHandler.removeCallbacks(hideFsControlsRunnable)
         fullscreenTouchCatcher.visibility = View.GONE
@@ -2429,21 +2637,17 @@ class MainActivity : AppCompatActivity() {
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         showSystemBars()
         applyVideoStageMode()
-        scheduleResizeRecovery(resumePlayback = wasPlaying)
+        scheduleResizeRecovery(resumePlayback = pendingFullscreenWasPlaying)
     }
 
     private fun showFsControlsTemporarily() {
         fullscreenControlsOverlay.visibility = View.VISIBLE
-        fullscreenControlsOverlay.bringToFront()
         uiHandler.removeCallbacks(hideFsControlsRunnable)
         uiHandler.postDelayed(hideFsControlsRunnable, 3500)
     }
 
     private fun seekToSeconds(sec: Double) {
-        playerWebView.evaluateJavascript(
-            "(function(){ if(window.__ytSeek){ window.__ytSeek($sec); } else { const v=document.querySelector('video'); if(v){ v.currentTime=$sec; } } })();",
-            null
-        )
+        evalPlayerJs("(function(){ if(window.__ytSeek){ window.__ytSeek($sec); } else { const v=document.querySelector('video'); if(v){ v.currentTime=$sec; } } })();")
     }
 
     private fun seekRelative(deltaSeconds: Int) {
@@ -2459,19 +2663,16 @@ class MainActivity : AppCompatActivity() {
             if (isFinishing || isDestroyed || currentTrack == null || isPlaybackDismissed) return@Runnable
             applyVideoStageMode()
             val shouldPlay = if (resumePlayback) "true" else "false"
-            playerWebView.evaluateJavascript(
-                "if(window.__ytRecoverAfterResize){ window.__ytRecoverAfterResize($shouldPlay); }",
-                null
-            )
+            evalPlayerJs("if(window.__ytRecoverAfterResize){ window.__ytRecoverAfterResize($shouldPlay); }")
         }
         pendingResizeRecoverRunnable = run
-        uiHandler.postDelayed(run, 420L)
+        uiHandler.postDelayed(run, 520L)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         applyVideoStageMode()
-        scheduleResizeRecovery(resumePlayback = isPlaying)
+        scheduleResizeRecovery(resumePlayback = pendingFullscreenWasPlaying || isPlaying)
     }
 
     private fun playNextTrack() {
@@ -2506,10 +2707,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun togglePlayPause() {
         if (currentTrack == null) return
-        playerWebView.evaluateJavascript(
-            "(function(){ if(window.__ytTogglePlayPause){ window.__ytTogglePlayPause(); } else { const v=document.querySelector('video'); if(v){ if(v.paused){ v.play(); } else { v.pause(); } } } })();",
-            null
-        )
+        evalPlayerJs("(function(){ if(window.__ytTogglePlayPause){ window.__ytTogglePlayPause(); } else { const v=document.querySelector('video'); if(v){ if(v.paused){ v.play(); } else { v.pause(); } } } })();")
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -2526,8 +2724,8 @@ class MainActivity : AppCompatActivity() {
                 MotionEvent.ACTION_DOWN -> {
                     downRawX = event.rawX
                     downRawY = event.rawY
-                    dX = floatingVideoPopup.x - event.rawX
-                    dY = floatingVideoPopup.y - event.rawY
+                    dX = popupControlsHost.translationX - event.rawX
+                    dY = popupControlsHost.translationY - event.rawY
                     isDragging = false
                     true
                 }
@@ -2536,12 +2734,14 @@ class MainActivity : AppCompatActivity() {
                     val movedY = kotlin.math.abs(event.rawY - downRawY)
                     if (movedX > touchSlop || movedY > touchSlop) isDragging = true
                     if (isDragging) {
-                        val maxX = (rootFrame.width - floatingVideoPopup.width).coerceAtLeast(0).toFloat()
-                        val maxY = (rootFrame.height - floatingVideoPopup.height - dpToPx(64)).coerceAtLeast(0).toFloat()
+                        val maxX = (rootFrame.width - popupControlsHost.width).coerceAtLeast(0).toFloat()
+                        val maxY = (rootFrame.height - popupControlsHost.height - dpToPx(64)).coerceAtLeast(0).toFloat()
                         val newX = (event.rawX + dX).coerceIn(0f, maxX)
-                        val newY = (event.rawY + dY).coerceIn(0f, maxY)
-                        floatingVideoPopup.x = newX
-                        floatingVideoPopup.y = newY
+                        val newY = (event.rawY + dY).coerceIn(dpToPx(48).toFloat(), maxY)
+                        popupControlsHost.translationX = newX
+                        popupControlsHost.translationY = newY
+                        floatingVideoPopup.translationX = newX
+                        floatingVideoPopup.translationY = newY
                         savedPopupX = newX
                         savedPopupY = newY
                     }
@@ -2560,19 +2760,37 @@ class MainActivity : AppCompatActivity() {
         if (currentTrack == null) {
             nowPlayingOverlay.visibility = View.GONE
             floatingVideoPopup.visibility = View.GONE
+            popupControlsHost.visibility = View.GONE
             return
         }
+        val wasPlaying = isPlaying
         if (isVideoFullscreen) exitVideoFullscreen()
         nowPlayingOverlay.visibility = View.GONE
         isInFloatingPopup = true
         applyVideoStageMode()
+        // Keep audio/video smoothly playing with zero interruption
+        if (wasPlaying) {
+            uiHandler.postDelayed({
+                if (isInFloatingPopup && !isPlaybackDismissed) {
+                    evalPlayerJs("if(window.__ytRecoverAfterResize){ window.__ytRecoverAfterResize(true); }")
+                }
+            }, 180L)
+        }
     }
 
     private fun expandFromFloatingPopup() {
         if (currentTrack == null) return
+        val wasPlaying = isPlaying
         isInFloatingPopup = false
         nowPlayingOverlay.visibility = View.VISIBLE
         applyVideoStageMode()
+        if (wasPlaying) {
+            uiHandler.postDelayed({
+                if (!isInFloatingPopup && !isPlaybackDismissed) {
+                    evalPlayerJs("if(window.__ytRecoverAfterResize){ window.__ytRecoverAfterResize(true); }")
+                }
+            }, 180L)
+        }
     }
 
     private fun stopPlaybackAndDismiss() {
@@ -2582,19 +2800,24 @@ class MainActivity : AppCompatActivity() {
         isInFloatingPopup = false
         pendingResizeRecoverRunnable?.let { uiHandler.removeCallbacks(it) }
         pendingSmartMixRunnable?.let { uiHandler.removeCallbacks(it) }
+        pendingTrackLoadRunnable?.let { uiHandler.removeCallbacks(it) }
+        pendingWatchdogRunnable?.let { uiHandler.removeCallbacks(it) }
         uiHandler.removeCallbacks(pendingNotifRunnable)
         if (isVideoFullscreen) exitVideoFullscreen()
 
-        playerWebView.evaluateJavascript(
-            "(function(){ if(window.__ytPause){ window.__ytPause(); } const v=document.querySelector('video'); if(v){ v.pause(); } })();",
-            null
-        )
-        playerWebView.stopLoading()
-        playerWebView.loadUrl("about:blank")
+        evalPlayerJs("if(window.__ytTeardown){ window.__ytTeardown(); }")
+        try {
+            playerWebView?.stopLoading()
+            playerWebView?.loadUrl("about:blank")
+        } catch (_: Exception) {
+        }
 
         currentTrack = null
+        videoBufferingSpinner.visibility = View.GONE
         floatingVideoPopup.visibility = View.GONE
+        popupControlsHost.visibility = View.GONE
         nowPlayingOverlay.visibility = View.GONE
+        miniProgressBar.progress = 0
         miniTitle.text = "Nothing is playing"
         miniArtist.text = "Tap any song or video to play"
         updatePlayPauseIcons(false)
@@ -2803,7 +3026,7 @@ class MainActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
-                    customView != null -> playerWebView.webChromeClient?.onHideCustomView()
+                    customView != null -> playerWebView?.webChromeClient?.onHideCustomView()
                     isVideoFullscreen -> exitVideoFullscreen()
                     nowPlayingOverlay.visibility == View.VISIBLE -> minimizeToFloatingPopup()
                     activeMainTab == MainTab.SEARCH && isWebSearchMode && browseWebInitialized && browseWebView.canGoBack() -> {

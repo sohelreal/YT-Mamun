@@ -788,7 +788,17 @@
             </LinearLayout>
         </FrameLayout>
 
-        <!-- Persistent Mini-Player Bar -->
+        <!-- Persistent Mini-Player Bar with YT Music Hairline Progress -->
+        <ProgressBar
+            android:id="@+id/miniProgressBar"
+            style="?android:attr/progressBarStyleHorizontal"
+            android:layout_width="match_parent"
+            android:layout_height="2dp"
+            android:max="1000"
+            android:progress="0"
+            android:progressBackgroundTint="#2A2A2A"
+            android:progressTint="#FF0033" />
+
         <LinearLayout
             android:id="@+id/miniPlayerBar"
             android:layout_width="match_parent"
@@ -1078,18 +1088,14 @@
             android:paddingBottom="24dp" />
     </LinearLayout>
 
-    <!-- ==================== 3. SINGLE PERMANENT VIDEO STAGE HOST ==================== -->
-    <com.google.android.material.card.MaterialCardView
+    <!-- ==================== 3. HARDWARE-SAFE VIDEO STAGE HOST (NO ROUNDED CARD CLIPPING, GPU-SCALED POPUP) ==================== -->
+    <FrameLayout
         android:id="@+id/floatingVideoPopup"
         android:layout_width="match_parent"
         android:layout_height="228dp"
         android:layout_gravity="top|start"
-        android:visibility="gone"
-        app:cardBackgroundColor="#000000"
-        app:cardCornerRadius="0dp"
-        app:cardElevation="0dp"
-        app:strokeColor="#3A3A3A"
-        app:strokeWidth="0dp">
+        android:background="#000000"
+        android:visibility="gone">
 
         <FrameLayout
             android:id="@+id/popupVideoSlot"
@@ -1097,13 +1103,23 @@
             android:layout_height="match_parent"
             android:background="#000000">
 
-            <com.example.adfreeyt.BackgroundWebView
-                android:id="@+id/playerWebView"
+            <!-- Dedicated container for BackgroundWebView so it can be cleanly recycled if renderer ever stalls -->
+            <FrameLayout
+                android:id="@+id/webViewContainer"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
-                android:layout_gravity="center" />
+                android:background="#000000" />
 
-            <!-- Transparent touch interceptor for Normal Video mode: prevents m.youtube.com controls from ever appearing; tap toggles play/pause, double-tap left/right seeks 10s -->
+            <!-- Subtle buffering spinner shown while a new track loads -->
+            <ProgressBar
+                android:id="@+id/videoBufferingSpinner"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:layout_gravity="center"
+                android:indeterminateTint="#FF0033"
+                android:visibility="gone" />
+
+            <!-- Transparent touch interceptor for Normal Video mode: tap toggles play/pause, double-tap left/right seeks 10s -->
             <View
                 android:id="@+id/normalVideoTouchOverlay"
                 android:layout_width="match_parent"
@@ -1260,40 +1276,47 @@
                 android:background="@drawable/bg_fullscreen_btn"
                 android:padding="8dp"
                 android:src="@drawable/ic_fullscreen" />
-
-            <View
-                android:id="@+id/popupDragOverlay"
-                android:layout_width="match_parent"
-                android:layout_height="match_parent"
-                android:background="#00000000"
-                android:clickable="true"
-                android:focusable="true"
-                android:visibility="gone" />
-
-            <ImageView
-                android:id="@+id/btnPopupClose"
-                android:layout_width="30dp"
-                android:layout_height="30dp"
-                android:layout_gravity="top|end"
-                android:layout_margin="5dp"
-                android:background="@drawable/bg_fullscreen_btn"
-                android:contentDescription="Close Popup"
-                android:padding="6dp"
-                android:src="@drawable/ic_close"
-                android:visibility="gone" />
-
-            <ImageView
-                android:id="@+id/btnPopupPlayPause"
-                android:layout_width="30dp"
-                android:layout_height="30dp"
-                android:layout_gravity="bottom|start"
-                android:layout_margin="5dp"
-                android:background="@drawable/bg_fullscreen_btn"
-                android:contentDescription="Play or Pause"
-                android:padding="6dp"
-                android:src="@drawable/ic_pause_white"
-                android:visibility="gone" />
         </FrameLayout>
-    </com.google.android.material.card.MaterialCardView>
+    </FrameLayout>
+
+    <!-- ==================== 4. CRISP 1:1 FLOATING POPUP CONTROLS OVERLAY (SIBLING OVER GPU-SCALED VIDEO) ==================== -->
+    <FrameLayout
+        android:id="@+id/popupControlsHost"
+        android:layout_width="200dp"
+        android:layout_height="114dp"
+        android:layout_gravity="top|start"
+        android:background="@drawable/bg_popup_border"
+        android:visibility="gone">
+
+        <View
+            android:id="@+id/popupDragOverlay"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="#00000000"
+            android:clickable="true"
+            android:focusable="true" />
+
+        <ImageView
+            android:id="@+id/btnPopupClose"
+            android:layout_width="30dp"
+            android:layout_height="30dp"
+            android:layout_gravity="top|end"
+            android:layout_margin="5dp"
+            android:background="@drawable/bg_fullscreen_btn"
+            android:contentDescription="Close Popup"
+            android:padding="6dp"
+            android:src="@drawable/ic_close" />
+
+        <ImageView
+            android:id="@+id/btnPopupPlayPause"
+            android:layout_width="30dp"
+            android:layout_height="30dp"
+            android:layout_gravity="bottom|start"
+            android:layout_margin="5dp"
+            android:background="@drawable/bg_fullscreen_btn"
+            android:contentDescription="Play or Pause"
+            android:padding="6dp"
+            android:src="@drawable/ic_pause_white" />
+    </FrameLayout>
 
 </FrameLayout>

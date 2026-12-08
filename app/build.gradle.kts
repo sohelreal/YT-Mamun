@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.adfreeyt"
         minSdk = 24
         targetSdk = 34
-        versionCode = 26
-        versionName = "17.2"
+        versionCode = 27
+        versionName = "18.0"
     }
 
     buildTypes {
